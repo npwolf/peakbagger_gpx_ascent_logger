@@ -64,20 +64,25 @@ In the [Developer Dashboard](https://chrome.google.com/webstore/devconsole/):
 - **Publisher > Settings**: copy the **publisher ID**.
 - The extension's **Package** tab: copy the 32-character **item ID**.
 
-### 3. GitHub: repository variables
+### 3. Fill in the values in the workflow
 
-In **Settings → Secrets and variables → Actions → Variables**, add:
+Set these in the `env:` block at the top of `.github/workflows/release.yml`.
+None of them are secrets: they're identifiers, and only this repo's `main`
+branch is trusted by the Google Cloud setup from step 1.
 
-| Variable                         | Value                                                            |
-| -------------------------------- | ---------------------------------------------------------------- |
-| `CWS_PUBLISHER_ID`               | publisher ID from step 2                                         |
-| `CWS_EXTENSION_ID`               | item ID from step 2                                              |
-| `GCP_SERVICE_ACCOUNT`            | `cws-publisher@<project>.iam.gserviceaccount.com`                |
-| `GCP_WORKLOAD_IDENTITY_PROVIDER` | the `projects/…/providers/github-actions` path printed in step 1 |
+| Value                            | Where it comes from                                        |
+| -------------------------------- | ---------------------------------------------------------- |
+| `CWS_EXTENSION_ID`               | already set: the ID in the store listing URL               |
+| `CWS_PUBLISHER_ID`               | publisher ID from step 2                                   |
+| `GCP_SERVICE_ACCOUNT`            | `cws-publisher@<project>.iam.gserviceaccount.com`          |
+| `GCP_WORKLOAD_IDENTITY_PROVIDER` | the `projects/…/providers/github-actions` path from step 1 |
 
-None of these are secrets. The workflow publishes from a GitHub environment
-named `chrome-web-store`. To approve each submission by hand, add yourself as
-a required reviewer in **Settings → Environments → chrome-web-store**.
+Until they're filled in, the publish job stops at its first step with an
+error pointing here.
+
+The workflow publishes from a GitHub environment named `chrome-web-store`. To
+approve each submission by hand, add yourself as a required reviewer in
+**Settings → Environments → chrome-web-store**.
 
 ## When a release fails
 

@@ -7,6 +7,17 @@ name: Release
 #
 # One-time setup is described in RELEASING.md.
 
+# Identifiers, not credentials: without the matching Google Cloud trust setup
+# (which only accepts this repo's main branch) they can't publish anything.
+env:
+  # Chrome Web Store item ID (the extension ID in the store URL).
+  CWS_EXTENSION_ID: lbcjmeafbjmcoibilcjgameoliclhhla
+  # Developer Dashboard → Publisher → Settings.
+  CWS_PUBLISHER_ID: TODO-publisher-id
+  # Printed by the setup commands in RELEASING.md.
+  GCP_SERVICE_ACCOUNT: TODO-service-account-email
+  GCP_WORKLOAD_IDENTITY_PROVIDER: TODO-workload-identity-provider
+
 on:
   push:
     branches: [main]
@@ -57,9 +68,16 @@ jobs:
       id-token: write # keyless auth to Google Cloud
     env:
       VERSION: ${{ needs.check-version.outputs.version }}
-      ITEM: publishers/${{ vars.CWS_PUBLISHER_ID }}/items/${{ vars.CWS_EXTENSION_ID }}
       API: https://chromewebstore.googleapis.com
     steps:
+      - name: Check the release settings are filled in
+        run: |
+          if env | grep -E '^(CWS|GCP)_' | grep TODO; then
+            echo "::error::Fill in the TODO values at the top of .github/workflows/release.yml (see RELEASING.md)."
+            exit 1
+          fi
+          echo "ITEM=publishers/$CWS_PUBLISHER_ID/items/$CWS_EXTENSION_ID" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - name: Build the package
@@ -69,8 +87,8 @@ jobs:
         id: auth
         uses: google-github-actions/auth@v2
         with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.GCP_SERVICE_ACCOUNT }}
           token_format: access_token
           access_token_scopes: https://www.googleapis.com/auth/chromewebstore
 
