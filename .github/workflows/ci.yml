@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  pull_request:
+  # The release workflow runs this first on every push to main.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: Check formatting
+        run: npx prettier --check .
+
+      - name: Lint
+        run: npx eslint *.js test/*.js
+
+      - name: Test
+        run: npm test
+
+      - name: Check the manifest
+        run: |
+          jq -e '.version | test("^[0-9]+(\\.[0-9]+){0,3}$")' manifest.json
+          for file in $(jq -r '[.content_scripts[].js[], .background.service_worker, .action.default_popup, .icons[]] | unique[]' manifest.json); do
+            test -f "$file" || { echo "::error::manifest.json references missing file $file"; exit 1; }
+          done
+
+      - name: Build the package
+        run: ./zip_extension.sh

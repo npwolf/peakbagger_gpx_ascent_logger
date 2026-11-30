@@ -1,0 +1,135 @@
+name: Release
+
+# On every push to main: run CI, and if manifest.json has a version that has
+# not been released yet (no v<version> tag), build the zip, upload it to the
+# Chrome Web Store, submit it for review, and tag a GitHub release.
+# Merges that don't bump the version only run CI.
+#
+# One-time setup is described in RELEASING.md.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  check-version:
+    needs: ci
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # for tags
+
+      - id: version
+        run: |
+          version=$(jq -r .version manifest.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "v$version is already released; bump the version in manifest.json to publish." >> "$GITHUB_STEP_SUMMARY"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish:
+    needs: check-version
+    if: needs.check-version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    # Add required reviewers to this environment in the repo settings if you
+    # want to approve each store submission by hand.
+    environment: chrome-web-store
+    permissions:
+      contents: write # create the tag and GitHub release
+      id-token: write # keyless auth to Google Cloud
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
+      ITEM: publishers/${{ vars.CWS_PUBLISHER_ID }}/items/${{ vars.CWS_EXTENSION_ID }}
+      API: https://chromewebstore.googleapis.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the package
+        run: ./zip_extension.sh
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
+
+      - name: Upload to the Chrome Web Store
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          zip="peakbagger_gpx_ascent_logger-v$VERSION.zip"
+          response=$(curl -sS --fail-with-body -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -T "$zip" \
+            "$API/upload/v2/$ITEM:upload")
+          echo "$response"
+          state=$(jq -r .uploadState <<<"$response")
+
+          # Large uploads are processed asynchronously.
+          for _ in $(seq 30); do
+            [[ "$state" == *IN_PROGRESS ]] || break
+            sleep 10
+            status=$(curl -sS --fail-with-body \
+              -H "Authorization: Bearer $TOKEN" \
+              "$API/v2/$ITEM:fetchStatus")
+            state=$(jq -r .lastAsyncUploadState <<<"$status")
+            echo "Upload state: $state"
+          done
+
+          if [ "$state" != "SUCCEEDED" ]; then
+            echo "::error::Upload ended in state $state"
+            exit 1
+          fi
+
+      - name: Submit for review and publish
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          # DEFAULT_PUBLISH: goes live automatically once review approves it.
+          response=$(curl -sS --fail-with-body -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{"publishType": "DEFAULT_PUBLISH"}' \
+            "$API/v2/$ITEM:publish")
+          echo "$response"
+          state=$(jq -r .state <<<"$response")
+          case "$state" in
+            PENDING_REVIEW|PUBLISHED|STAGED) ;;
+            *) echo "::error::Publish returned state $state"; exit 1 ;;
+          esac
+          {
+            echo "### Chrome Web Store: v$VERSION submitted"
+            echo "State: \`$state\`"
+            jq -r '.warningInfo.warnings[]? | "- ⚠️ \(.reason): \(.description)"' <<<"$response"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tag and create a GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" \
+            "peakbagger_gpx_ascent_logger-v$VERSION.zip" \
+            --target "$GITHUB_SHA" \
+            --title "v$VERSION" \
+            --generate-notes

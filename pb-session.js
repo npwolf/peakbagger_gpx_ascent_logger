@@ -3,6 +3,7 @@
 // instead of the page. Only a real top-level peakbagger.com document gets
 // through, so this content script is the extension's bridge to the site: it
 // caches who is logged in, and runs peakbagger fetches on the site's behalf.
+/* global isCloudflareChallengePage, isCloudflareChallengeResponse */
 (() => {
   const SESSION_KEY = "pbSession";
 
@@ -26,6 +27,8 @@
   }
 
   function cacheSession() {
+    // The interstitial has neither header; leave the cache alone.
+    if (isCloudflareChallengePage()) return;
     const climberId = findClimberId();
     if (climberId) {
       chrome.storage.local.set({
@@ -37,15 +40,27 @@
   }
 
   async function proxyFetch(url) {
+    // A tab still showing the interstitial has no clearance cookie yet, so
+    // any fetch from it would be challenged as well.
+    if (isCloudflareChallengePage()) {
+      return { ok: false, challenged: true };
+    }
     const response = await fetch(url, {
       credentials: "include",
       cache: "no-store",
     });
     const text = await response.text();
+    if (isCloudflareChallengeResponse(response, text)) {
+      return { ok: false, challenged: true, status: response.status };
+    }
     return { ok: response.ok, status: response.status, text };
   }
 
   chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+    if (request.action === "pbPing") {
+      sendResponse({ ready: true, challenged: isCloudflareChallengePage() });
+      return;
+    }
     if (request.action !== "pbFetch") return;
     proxyFetch(request.url)
       .then(sendResponse)

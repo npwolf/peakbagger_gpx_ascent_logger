@@ -1,45 +1,101 @@
-/* global GPXPeakTrack */
-window.contentScriptLoaded = true;
-console.log("Content script loaded");
+/* global GPXPeakTrack, isCloudflareChallengePage */
+// The background script opens this editor with a draft job attached to the
+// tab. Every page load in the tab asks for that job and advances it:
+//   fill    -> fill the form, attach the GPX, click Preview
+//   preview -> confirm the Preview postback landed, then notify
+// Pulling the job (rather than having it pushed once) means a Cloudflare
+// interstitial before the editor, or one that eats the Preview POST, only
+// delays the draft: the real page loads afterwards and picks the job up.
+const MAX_DRAFT_ATTEMPTS = 3;
 
-// Remove the DOMContentLoaded listener and check immediately
-checkForStoredNotification();
+runDraftJob();
 
-chrome.runtime.onMessage.addListener((request, _sender, _sendResponse) => {
-  console.log("Message received:", request);
-  if (request.action === "processGPXContent") {
-    processGPXData(request.peakData);
+async function runDraftJob() {
+  if (isCloudflareChallengePage()) {
+    console.log("Cloudflare check in progress; waiting for the real page.");
+    return;
   }
-});
 
-async function processGPXData(peakData) {
+  let job;
   try {
-    // Check if we're on an ascent page
+    ({ job } = await chrome.runtime.sendMessage({ action: "getDraftJob" }));
+  } catch (error) {
+    console.error("Could not reach the extension:", error);
+    return;
+  }
+  if (!job) return;
+
+  try {
     if (!document.body.textContent.includes("Ascent of")) {
-      alert("Failed to properly load ascent page. Try logging in again.");
+      await finishJob();
+      alert(
+        "Peakbagger did not show the ascent editor. Make sure you are logged in to peakbagger.com and try again."
+      );
       return;
     }
 
-    const parser = new DOMParser();
-    const gpxDocXml = parser.parseFromString(peakData.gpxContent, "text/xml");
-    const gpxPeakTrack = new GPXPeakTrack(
-      peakData.trackPoints,
-      peakData.peakCoordinates
-    );
-    console.log(
-      "processGPXData: Peak coordinates:",
-      gpxPeakTrack.peakCoordinates
-    );
-    await fillFormFields(gpxPeakTrack);
-    await uploadTrack(gpxDocXml);
+    if (job.stage === "preview") {
+      if (previewLanded()) {
+        await finishJob();
+        showNotification("✓ Fields updated! Please review, modify and submit.");
+        return;
+      }
+      // The Preview POST was lost (typically to a Cloudflare check that
+      // reloaded the page as a plain GET). Fill the form again.
+      console.log("Preview did not stick; refilling the form.");
+    }
+
+    if (job.attempts >= MAX_DRAFT_ATTEMPTS) {
+      await finishJob();
+      alert(
+        "Could not upload the GPX track to Peakbagger after several tries. Please try again."
+      );
+      return;
+    }
+
+    await processGPXData(job.peakData, job.attempts + 1);
   } catch (error) {
     console.error("Error processing GPX:", error, error.stack);
+    await finishJob();
     alert(error.message);
-    return;
   }
 }
 
-async function uploadTrack(gpxDocXml) {
+// A fresh editor has an empty starting elevation; after our Preview postback
+// the server echoes back the value we filled in.
+function previewLanded() {
+  const startFt = document.getElementById("StartFt");
+  return !!(startFt && startFt.value.trim());
+}
+
+function finishJob() {
+  return chrome.runtime
+    .sendMessage({ action: "finishDraftJob" })
+    .catch(() => {});
+}
+
+async function processGPXData(peakData, attempts) {
+  const parser = new DOMParser();
+  const gpxDocXml = parser.parseFromString(peakData.gpxContent, "text/xml");
+  const gpxPeakTrack = new GPXPeakTrack(
+    peakData.trackPoints,
+    peakData.peakCoordinates
+  );
+  console.log(
+    "processGPXData: Peak coordinates:",
+    gpxPeakTrack.peakCoordinates
+  );
+  await fillFormFields(gpxPeakTrack);
+  // Record the stage before the click navigates away.
+  await chrome.runtime.sendMessage({
+    action: "updateDraftJob",
+    changes: { stage: "preview", attempts },
+  });
+  attachTrack(gpxDocXml);
+  clickPreview();
+}
+
+function attachTrack(gpxDocXml) {
   const serializer = new XMLSerializer();
   const gpxString = serializer.serializeToString(gpxDocXml);
   const blob = new Blob([gpxString], { type: "application/gpx+xml" });
@@ -50,7 +106,6 @@ async function uploadTrack(gpxDocXml) {
   dataTransfer.items.add(file);
   const fileInput = document.getElementById("GPXUpload");
   fileInput.files = dataTransfer.files;
-  await clickPreviewAndNotify();
 }
 
 async function fillFormFields(peak) {
@@ -91,18 +146,12 @@ async function fillFormFields(peak) {
   document.getElementById("DnMin").value = peak.fromPeakTrack.duration.minutes;
 }
 
-// Click preview and wait for page to reload before displaying notification
-async function clickPreviewAndNotify() {
-  console.log("clickPreviewAndNotify");
+function clickPreview() {
   const previewButton = document.getElementById("GPXPreview");
-  if (previewButton) {
-    console.log("Clicking preview button");
-    await chrome.storage.local.set({
-      pendingNotification:
-        "✓ Fields updated! Please review, modify and submit.",
-    });
-    previewButton.click();
+  if (!previewButton) {
+    throw new Error("Could not find Peakbagger's GPX Preview button.");
   }
+  previewButton.click();
 }
 
 function showNotification(message) {
@@ -160,21 +209,4 @@ async function updateFormId(id, value) {
   if (!element) return;
   element.value = value;
   await triggerChangeAndWait(element);
-}
-
-async function checkForStoredNotification() {
-  console.log("Checking for stored notification");
-  try {
-    const result = await chrome.storage.local.get("pendingNotification");
-    if (result.pendingNotification) {
-      console.log("Found stored notification:", result.pendingNotification);
-      // Small delay to ensure DOM is ready
-      setTimeout(() => {
-        showNotification(result.pendingNotification);
-      }, 500);
-      await chrome.storage.local.remove("pendingNotification");
-    }
-  } catch (error) {
-    console.error("Error checking stored notification:", error);
-  }
 }
