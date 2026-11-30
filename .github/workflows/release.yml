@@ -13,10 +13,10 @@ env:
   # Chrome Web Store item ID (the extension ID in the store URL).
   CWS_EXTENSION_ID: lbcjmeafbjmcoibilcjgameoliclhhla
   # Developer Dashboard → Publisher → Settings.
-  CWS_PUBLISHER_ID: TODO-publisher-id
+  CWS_PUBLISHER_ID: 91ab61d9-62e2-4de6-81da-db9f9708af47
   # Printed by the setup commands in RELEASING.md.
-  GCP_SERVICE_ACCOUNT: TODO-service-account-email
-  GCP_WORKLOAD_IDENTITY_PROVIDER: TODO-workload-identity-provider
+  GCP_SERVICE_ACCOUNT: cws-publisher@peakbagger-release-668.iam.gserviceaccount.com
+  GCP_WORKLOAD_IDENTITY_PROVIDER: projects/46522105073/locations/global/workloadIdentityPools/github/providers/github-actions
 
 on:
   push:

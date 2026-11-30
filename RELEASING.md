@@ -30,7 +30,7 @@ REPO=npwolf/peakbagger_gpx_ascent_logger
 SA=cws-publisher@$PROJECT_ID.iam.gserviceaccount.com
 
 gcloud services enable chromewebstore.googleapis.com \
-  iamcredentials.googleapis.com sts.googleapis.com --project "$PROJECT_ID"
+  iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com --project "$PROJECT_ID"
 
 # The account needs no IAM roles; its only power is being linked to your
 # Chrome Web Store publisher in step 2.
