@@ -108,7 +108,7 @@ test.describe("pbFetch", () => {
     assert.deepEqual(tabs.log.activated, []);
   });
 
-  test("shows the tab when a challenge needs the user", async () => {
+  test("shows the tab when a challenge needs the user, and leaves it open", async () => {
     const env = {};
     const tabs = createFakeTabs({
       newTabHandler: () => challengeThenRealPage(env, 30000, "<solved/>"),
@@ -116,17 +116,41 @@ test.describe("pbFetch", () => {
     Object.assign(env, loadBackground({ tabs }));
 
     assert.equal(await env.context.pbFetch(API_URL), "<solved/>");
-    assert.deepEqual(tabs.log.activated, [tabs.log.created[0].id]);
+    const [tab] = tabs.log.created;
+    assert.deepEqual(tabs.log.activated, [tab.id]);
+    // The user may still be looking at it; it's theirs now.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(tabs.log.removed, []);
   });
 
-  test("gives up with a clear error when the challenge never clears", async () => {
+  test("gives up with a clear error, leaving the tab open to finish the check in", async () => {
     const env = {};
     const tabs = createFakeTabs({
       newTabHandler: () => challengeThenRealPage(env, Infinity),
     });
     Object.assign(env, loadBackground({ tabs }));
 
-    await assert.rejects(env.context.pbFetch(API_URL), /security check/);
+    await assert.rejects(
+      env.context.pbFetch(API_URL),
+      /Finish it in the peakbagger.com tab/
+    );
+    assert.equal(tabs.log.activated.length, 1);
+    assert.deepEqual(tabs.log.removed, []);
+  });
+
+  test("a quiet (non-interactive) fetch never shows the tab and gives up fast", async () => {
+    const env = {};
+    const tabs = createFakeTabs({
+      newTabHandler: () => challengeThenRealPage(env, Infinity),
+    });
+    Object.assign(env, loadBackground({ tabs }));
+
+    await assert.rejects(
+      env.context.pbFetch(API_URL, { interactive: false }),
+      /Open peakbagger.com, complete it/
+    );
+    assert.deepEqual(tabs.log.activated, []);
+    assert.ok(env.clock.now < 20000, `took ${env.clock.now}ms`);
     await waitFor(() => tabs.log.removed.length === 1);
   });
 
@@ -147,6 +171,35 @@ test.describe("pbFetch", () => {
 
     assert.equal(await context.pbFetch(API_URL), "<retried/>");
     assert.equal(tabs.log.reloaded.length, 1);
+  });
+
+  test("the retry waits for the reloaded page, not the old one", async () => {
+    // The old document keeps answering pings for a while after reload()
+    // returns; only the new document's fetch passes.
+    const env = {};
+    let currentDoc = "old";
+    const docFetches = [];
+    const tabs = createFakeTabs({
+      newTabHandler: (tab) => {
+        tab.onReload = () => {
+          const at = env.clock.now + 3000;
+          env.clock.setTimeout(() => (currentDoc = "new"), at - env.clock.now);
+        };
+        return (message) => {
+          if (message.action === "pbPing") {
+            return { ready: true, challenged: false, documentId: currentDoc };
+          }
+          docFetches.push(currentDoc);
+          return currentDoc === "old"
+            ? { ok: false, challenged: true, documentId: "old" }
+            : { ok: true, status: 200, text: "<from-new-doc/>" };
+        };
+      },
+    });
+    Object.assign(env, loadBackground({ tabs }));
+
+    assert.equal(await env.context.pbFetch(API_URL), "<from-new-doc/>");
+    assert.deepEqual(docFetches, ["old", "new"]);
   });
 
   test("does not retry forever when every fetch is challenged", async () => {
@@ -203,6 +256,41 @@ test.describe("refreshSession", () => {
     assert.equal(local.data.pbSession.climberId, "4242");
   });
 
+  for (const link of [
+    "<a href='/climber/climber.aspx?cid=4242'>My Home Page</a>",
+    '<a class="x" href="climber.aspx?x=1&amp;cid=4242&amp;y=2">My Home Page</a>',
+    '<a href="climber.aspx?cid=4242"><b>My Home Page</b></a>',
+  ]) {
+    test(`finds the climber id in ${link}`, async () => {
+      const tabs = createFakeTabs({
+        openTabs: [
+          { id: 1, url: HOME, handler: realPage(`Logged in: X ${link}`) },
+        ],
+      });
+      const { send } = loadBackground({ tabs });
+      assert.deepEqual(await send({ action: "refreshSession" }), {
+        climberId: "4242",
+      });
+    });
+  }
+
+  test("keeps a cached session when the page doesn't look logged out", async () => {
+    const tabs = createFakeTabs({
+      openTabs: [
+        { id: 1, url: HOME, handler: realPage("Logged in: X, new layout") },
+      ],
+    });
+    const { send, local } = loadBackground({
+      tabs,
+      localStorage: { pbSession: { climberId: "77" } },
+    });
+
+    assert.deepEqual(await send({ action: "refreshSession" }), {
+      climberId: "77",
+    });
+    assert.equal(local.data.pbSession.climberId, "77");
+  });
+
   test("clears the cache when logged out", async () => {
     const tabs = createFakeTabs({
       openTabs: [
@@ -224,7 +312,7 @@ test.describe("refreshSession", () => {
     assert.equal(local.data.pbSession, undefined);
   });
 
-  test("returns the error when peakbagger cannot be reached", async () => {
+  test("never brings a tab forward (that would close the popup)", async () => {
     const env = {};
     const tabs = createFakeTabs({
       newTabHandler: () => challengeThenRealPage(env, Infinity),
@@ -233,6 +321,8 @@ test.describe("refreshSession", () => {
 
     const response = await env.send({ action: "refreshSession" });
     assert.match(response.error, /security check/);
+    assert.deepEqual(tabs.log.activated, []);
+    await waitFor(() => tabs.log.removed.length === 1);
   });
 });
 
@@ -309,20 +399,34 @@ test.describe("peak lookups", () => {
 
 test.describe("draft jobs", () => {
   const peakData = (id) => ({ id, peakCoordinates: { lat: 1, lon: 2 } });
+  const jobKey = (tabId) => `draftJob:${tabId}`;
+  const from = (tabId) => ({ tab: { id: tabId } });
 
-  test("draftPBAscent opens the editor and stores a job for its tab", async () => {
+  test("draftPBAscent stores the job before the editor starts loading", async () => {
     const tabs = createFakeTabs();
     const { send, session } = loadBackground({ tabs });
+    const order = [];
+    const set = session.set.bind(session);
+    session.set = async (items) => {
+      order.push(`store ${Object.keys(items)}`);
+      return set(items);
+    };
+    tabs.api.onUpdated.addListener((tabId, info, tab) => {
+      if (info.status === "loading") order.push(`load ${tab.url}`);
+    });
 
     await send({ action: "draftPBAscent", userId: 9, peakData: peakData(55) });
 
     const [tab] = tabs.log.created;
-    assert.equal(
-      tab.url,
-      "https://peakbagger.com/climber/ascentedit.aspx?pid=55&cid=9"
-    );
+    const editor =
+      "https://peakbagger.com/climber/ascentedit.aspx?pid=55&cid=9";
     assert.equal(tab.active, true);
-    assert.deepEqual(session.data.draftJobs[tab.id], {
+    assert.deepEqual(order, [
+      "load about:blank",
+      `store ${jobKey(tab.id)}`,
+      `load ${editor}`,
+    ]);
+    assert.deepEqual(session.data[jobKey(tab.id)], {
       peakData: peakData(55),
       stage: "fill",
       attempts: 0,
@@ -334,8 +438,7 @@ test.describe("draft jobs", () => {
     const { send } = loadBackground({ tabs });
     await send({ action: "draftPBAscent", userId: 9, peakData: peakData(1) });
     await send({ action: "draftPBAscent", userId: 9, peakData: peakData(2) });
-    const [first, second] = tabs.log.created;
-    const from = (tab) => ({ tab: { id: tab.id } });
+    const [first, second] = tabs.log.created.map((tab) => tab.id);
 
     assert.equal(
       (await send({ action: "getDraftJob" }, from(second))).job.peakData.id,
@@ -343,10 +446,7 @@ test.describe("draft jobs", () => {
     );
 
     await send(
-      {
-        action: "updateDraftJob",
-        changes: { stage: "preview", attempts: 1 },
-      },
+      { action: "updateDraftJob", changes: { stage: "preview", attempts: 1 } },
       from(first)
     );
     const { job } = await send({ action: "getDraftJob" }, from(first));
@@ -365,36 +465,57 @@ test.describe("draft jobs", () => {
 
   test("a tab with no job gets null", async () => {
     const { send } = loadBackground();
-    assert.deepEqual(
-      await send({ action: "getDraftJob" }, { tab: { id: 1 } }),
-      {
-        job: null,
-      }
-    );
+    assert.deepEqual(await send({ action: "getDraftJob" }, from(1)), {
+      job: null,
+    });
   });
 
   test("updating a finished job does not recreate it", async () => {
     const { send, session } = loadBackground();
     await send(
       { action: "updateDraftJob", changes: { stage: "preview" } },
-      { tab: { id: 1 } }
+      from(1)
     );
-    assert.deepEqual(serialize(session.data.draftJobs), {});
+    assert.deepEqual(serialize(session.data), {});
   });
 
-  test("closing the tab drops its job", async () => {
+  test("closing a tab drops only its job, without rewriting the others", async () => {
     const tabs = createFakeTabs();
     const { send, session } = loadBackground({ tabs });
     await send({ action: "draftPBAscent", userId: 9, peakData: peakData(1) });
-    const [tab] = tabs.log.created;
+    await send({ action: "draftPBAscent", userId: 9, peakData: peakData(2) });
+    const [first, second] = tabs.log.created.map((tab) => tab.id);
+    let writes = 0;
+    const set = session.set.bind(session);
+    session.set = async (items) => {
+      writes++;
+      return set(items);
+    };
 
-    await tabs.api.remove(tab.id);
-    await waitFor(() => !(tab.id in session.data.draftJobs));
+    await tabs.api.remove(first);
+    tabs.api.onRemoved.dispatch(999, {}); // an unrelated tab
+    await waitFor(() => !(jobKey(first) in session.data));
+    assert.ok(jobKey(second) in session.data);
+    assert.equal(writes, 0);
+  });
+
+  test("an editor that loads before we start waiting doesn't stall the next one", async () => {
+    const tabs = createFakeTabs({ instantLoad: true });
+    const { send, clock } = loadBackground({ tabs });
+
+    await send({
+      action: "draftMultiplePBAscents",
+      userId: 9,
+      peaksData: [peakData(1), peakData(2), peakData(3)],
+    });
+
+    assert.equal(tabs.log.created.length, 3);
+    assert.ok(clock.now < 5000, `took ${clock.now}ms`);
   });
 
   test("draftMultiplePBAscents opens editors one at a time, only the first in front", async () => {
     const tabs = createFakeTabs();
-    const { send, session } = loadBackground({ tabs });
+    const { send, session, clock } = loadBackground({ tabs });
 
     await send({
       action: "draftMultiplePBAscents",
@@ -403,16 +524,22 @@ test.describe("draft jobs", () => {
     });
 
     assert.deepEqual(
-      tabs.log.created.map((tab) => [
-        tab.url.match(/pid=(\d+)/)[1],
-        tab.active,
-      ]),
-      [
-        ["1", true],
-        ["2", false],
-        ["3", false],
-      ]
+      tabs.log.created.map((tab) => tab.active),
+      [true, false, false]
     );
-    assert.equal(Object.keys(session.data.draftJobs).length, 3);
+    assert.deepEqual(
+      tabs.log.navigated
+        .filter((nav) => nav.url.startsWith("https://"))
+        .map((nav) => nav.url.match(/pid=(\d+)/)[1]),
+      ["1", "2", "3"]
+    );
+    assert.equal(
+      Object.keys(session.data).filter((key) => key.startsWith("draftJob:"))
+        .length,
+      3
+    );
+    // Each editor finished loading almost immediately, so the loop only
+    // paused for its 1s spacing, not the 20s load timeout.
+    assert.ok(clock.now < 5000, `took ${clock.now}ms`);
   });
 });

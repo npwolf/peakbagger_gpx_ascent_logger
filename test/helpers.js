@@ -173,14 +173,40 @@ function createClock() {
 // A fake chrome.tabs. Each tab has a `handler(message)` standing in for the
 // content scripts in it: return a value to answer, or throw to simulate
 // "Receiving end does not exist". New tabs get `newTabHandler(tab)`.
-function createFakeTabs({ openTabs = [], newTabHandler } = {}) {
+// Navigations go "loading" at once and "complete" on the next turn of the
+// event loop, firing onUpdated like Chrome does; `log.navigated` records them.
+// With `instantLoad`, navigations complete synchronously, before the caller
+// can even attach a listener (a cached page can beat the background script).
+function createFakeTabs({ openTabs = [], newTabHandler, instantLoad } = {}) {
   let nextId = 100;
   const tabs = new Map();
-  const log = { created: [], removed: [], activated: [], reloaded: [] };
+  const log = {
+    created: [],
+    removed: [],
+    activated: [],
+    reloaded: [],
+    navigated: [],
+  };
   const onUpdated = createEvent();
   const onRemoved = createEvent();
 
-  for (const tab of openTabs) tabs.set(tab.id, { windowId: 1, ...tab });
+  for (const tab of openTabs) {
+    tabs.set(tab.id, { windowId: 1, status: "complete", ...tab });
+  }
+
+  function navigate(tab, url) {
+    tab.url = url;
+    tab.status = "loading";
+    log.navigated.push({ tabId: tab.id, url });
+    onUpdated.dispatch(tab.id, { status: "loading" }, tab);
+    const complete = () => {
+      if (!tabs.has(tab.id) || tab.url !== url) return;
+      tab.status = "complete";
+      onUpdated.dispatch(tab.id, { status: "complete" }, tab);
+    };
+    if (instantLoad) complete();
+    else setImmediate(complete);
+  }
 
   const api = {
     onUpdated,
@@ -193,23 +219,26 @@ function createFakeTabs({ openTabs = [], newTabHandler } = {}) {
       const tab = { id: nextId++, url, active, windowId: 1 };
       tab.handler = newTabHandler ? newTabHandler(tab) : () => undefined;
       tabs.set(tab.id, tab);
-      log.created.push({ ...tab });
+      log.created.push({ id: tab.id, url, active });
+      navigate(tab, url);
       return { id: tab.id, url, active, windowId: 1 };
     },
     async get(tabId) {
       if (!tabs.has(tabId)) throw new Error(`No tab with id: ${tabId}.`);
       return tabs.get(tabId);
     },
-    async update(tabId, props) {
+    async update(tabId, { url, ...props }) {
       const tab = await api.get(tabId);
       Object.assign(tab, props);
       if (props.active) log.activated.push(tabId);
+      if (url) navigate(tab, url);
       return tab;
     },
     async reload(tabId) {
       const tab = await api.get(tabId);
       log.reloaded.push(tabId);
       if (tab.onReload) tab.onReload();
+      navigate(tab, tab.url);
     },
     async remove(tabId) {
       tabs.delete(tabId);

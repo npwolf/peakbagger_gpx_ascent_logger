@@ -115,18 +115,16 @@ test.describe("session caching", () => {
 test.describe("message handling", () => {
   test("pbPing reports a ready real page", async () => {
     const { deliver } = load(LOGGED_IN_PAGE);
-    assert.deepEqual(await deliver({ action: "pbPing" }), {
-      ready: true,
-      challenged: false,
-    });
+    const { documentId, ...state } = await deliver({ action: "pbPing" });
+    assert.deepEqual(state, { ready: true, challenged: false });
+    assert.equal(typeof documentId, "string");
   });
 
   test("pbPing reports a challenge page", async () => {
     const { deliver } = load(CHALLENGE_PAGE);
-    assert.deepEqual(await deliver({ action: "pbPing" }), {
-      ready: true,
-      challenged: true,
-    });
+    const { documentId, ...state } = await deliver({ action: "pbPing" });
+    assert.deepEqual(state, { ready: true, challenged: true });
+    assert.equal(typeof documentId, "string");
   });
 
   test("pbFetch returns the response body", async () => {
@@ -157,7 +155,8 @@ test.describe("message handling", () => {
       fetched = true;
     };
     const result = await deliver({ action: "pbFetch", url: "/Async/x" });
-    assert.deepEqual(result, { ok: false, challenged: true });
+    assert.equal(result.ok, false);
+    assert.equal(result.challenged, true);
     assert.equal(fetched, false);
   });
 
@@ -168,5 +167,22 @@ test.describe("message handling", () => {
     };
     const result = await deliver({ action: "pbFetch", url: "/Async/x" });
     assert.deepEqual(result, { ok: false, error: "Failed to fetch" });
+  });
+
+  test("each page load gets its own documentId, reported on challenged fetches", async () => {
+    const first = load(LOGGED_IN_PAGE);
+    const second = load(LOGGED_IN_PAGE);
+    const ping1 = await first.deliver({ action: "pbPing" });
+    const ping2 = await second.deliver({ action: "pbPing" });
+    assert.notEqual(ping1.documentId, ping2.documentId);
+    assert.equal(
+      (await first.deliver({ action: "pbPing" })).documentId,
+      ping1.documentId
+    );
+
+    first.window.fetch = async () =>
+      fakeResponse(403, "", { "cf-mitigated": "challenge" });
+    const result = await first.deliver({ action: "pbFetch", url: "/x" });
+    assert.equal(result.documentId, ping1.documentId);
   });
 });

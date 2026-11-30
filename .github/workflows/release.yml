@@ -92,7 +92,30 @@ jobs:
           token_format: access_token
           access_token_scopes: https://www.googleapis.com/auth/chromewebstore
 
+      # Makes re-runs safe: if an earlier run already submitted this version
+      # but failed later (e.g. creating the GitHub release), skip straight to
+      # tagging instead of re-uploading a version the store will reject.
+      - name: Check what the store already has
+        id: store
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          status=$(curl -sS --fail-with-body \
+            -H "Authorization: Bearer $TOKEN" \
+            "$API/v2/$ITEM:fetchStatus")
+          echo "$status"
+          if jq -e --arg v "$VERSION" '
+              [.publishedItemRevisionStatus, .submittedItemRevisionStatus]
+              | map(.distributionChannels[]?.crxVersion)
+              | index($v) != null' <<<"$status" >/dev/null; then
+            echo "v$VERSION is already submitted or published; skipping upload." >> "$GITHUB_STEP_SUMMARY"
+            echo "submitted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "submitted=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Upload to the Chrome Web Store
+        if: steps.store.outputs.submitted != 'true'
         env:
           TOKEN: ${{ steps.auth.outputs.access_token }}
         run: |
@@ -121,6 +144,7 @@ jobs:
           fi
 
       - name: Submit for review and publish
+        if: steps.store.outputs.submitted != 'true'
         env:
           TOKEN: ${{ steps.auth.outputs.access_token }}
         run: |

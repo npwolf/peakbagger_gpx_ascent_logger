@@ -6,6 +6,9 @@
 /* global isCloudflareChallengePage, isCloudflareChallengeResponse */
 (() => {
   const SESSION_KEY = "pbSession";
+  // Identifies this document, so the background can tell a reloaded page's
+  // answers from the old page's.
+  const documentId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
   function findClimberId() {
     for (const link of document.querySelectorAll('a[href*="cid="]')) {
@@ -43,7 +46,7 @@
     // A tab still showing the interstitial has no clearance cookie yet, so
     // any fetch from it would be challenged as well.
     if (isCloudflareChallengePage()) {
-      return { ok: false, challenged: true };
+      return { ok: false, challenged: true, documentId };
     }
     const response = await fetch(url, {
       credentials: "include",
@@ -51,14 +54,23 @@
     });
     const text = await response.text();
     if (isCloudflareChallengeResponse(response, text)) {
-      return { ok: false, challenged: true, status: response.status };
+      return {
+        ok: false,
+        challenged: true,
+        status: response.status,
+        documentId,
+      };
     }
     return { ok: response.ok, status: response.status, text };
   }
 
   chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     if (request.action === "pbPing") {
-      sendResponse({ ready: true, challenged: isCloudflareChallengePage() });
+      sendResponse({
+        ready: true,
+        challenged: isCloudflareChallengePage(),
+        documentId,
+      });
       return;
     }
     if (request.action !== "pbFetch") return;
