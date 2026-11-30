@@ -239,8 +239,9 @@ function updateLoginSections(isLoggedIn, detail) {
 
 // The popup runs on the chrome-extension:// origin, and peakbagger.com is
 // behind Cloudflare, which answers requests from that origin with a bot
-// challenge instead of the page. So login state comes from pb-session.js,
-// which reads the climber id off peakbagger.com pages the user visits.
+// challenge instead of the page. Login state comes from pb-session.js, which
+// caches the climber id off peakbagger.com pages the user visits; when nothing
+// is cached, the background script reads the home page through a tab.
 async function checkLoginStatus() {
   try {
     const { pbSession } = await chrome.storage.local.get("pbSession");
@@ -249,9 +250,19 @@ async function checkLoginStatus() {
       updateLoginSections(true);
       return;
     }
+    const response = await chrome.runtime.sendMessage({
+      action: "refreshSession",
+    });
+    if (response && response.climberId) {
+      userId = response.climberId;
+      updateLoginSections(true);
+      return;
+    }
     updateLoginSections(
       false,
-      "If you are already logged in, open peakbagger.com in a tab, then reopen this popup."
+      response && response.error
+        ? `Could not check your Peakbagger login: ${response.error}`
+        : "Log in to peakbagger.com, then reopen this popup."
     );
   } catch (error) {
     console.error("Error checking login status:", error);
